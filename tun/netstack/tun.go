@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +40,11 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// defaultEndpointQueueSize is the channel.Endpoint queue depth used when
+// Options.EndpointQueueSize is zero. Matches the historical value used by
+// CreateNetTUN.
+const defaultEndpointQueueSize = 1024
+
 type netTun struct {
 	ep             *channel.Endpoint
 	stack          *stack.Stack
@@ -48,23 +54,142 @@ type netTun struct {
 	mtu            int
 	dnsServers     []netip.Addr
 	hasV4, hasV6   bool
+
+	// incomingDropOnFull controls WriteNotify's blocking behavior.
+	// When false (the default, used by the unbuffered incomingPacket
+	// channel created by CreateNetTUN) WriteNotify blocks until a
+	// reader pulls the packet — back-pressuring gVisor's TX path
+	// against the wireguard-go device reader. When true (set when
+	// Options.IncomingQueueSize > 0) WriteNotify performs a
+	// non-blocking send and drops the packet if the buffer is full,
+	// relying on the peer's TCP retransmits to recover. The former is
+	// the right default for a single-peer client tunnel; the latter
+	// is what a multi-peer L4 splice server typically wants.
+	incomingDropOnFull bool
+
+	// closed is set by Close() under CompareAndSwap so that double
+	// closes (e.g. defer Close() plus an explicit Close()) don't panic
+	// on channel re-close or double NIC removal.
+	closed atomic.Bool
 }
 
 type Net netTun
 
+// Options configures CreateNetTUNWithOptions. The zero value (other than
+// the required LocalAddresses / MTU fields supplied by the caller)
+// reproduces the exact behavior of CreateNetTUN, so existing callers can
+// migrate field-by-field without behavioral changes.
+//
+// Defaults documented per-field below; "default" means the value used
+// when the field is left at its zero value.
+type Options struct {
+	// LocalAddresses are assigned to NIC 1, one tcpip.ProtocolAddress
+	// per entry. Required; supplying an empty slice yields a stack
+	// with no addresses, which is rarely useful.
+	LocalAddresses []netip.Addr
+
+	// DNSServers is consulted by (*Net).LookupContextHost and
+	// (*Net).DialContext when resolving names. Leave nil if the caller
+	// only dials by IP literal (e.g. an L4 splice that takes the
+	// destination from inbound packet headers).
+	DNSServers []netip.Addr
+
+	// MTU of the channel-backed link. Required; no default.
+	MTU int
+
+	// HandleLocal, if non-nil, sets stack.Options.HandleLocal. Default
+	// (nil) preserves CreateNetTUN's true. Set to a pointer-to-false
+	// when using the stack as a routed gateway (TCP/UDP forwarders
+	// catching every flow regardless of destination IP) where local
+	// short-circuit delivery would skip the forwarder.
+	HandleLocal *bool
+
+	// Promiscuous enables stack.SetPromiscuousMode on NIC 1, which makes
+	// the stack accept packets whose destination address isn't one of
+	// the NIC's own addresses. Default false. Required for L4 splice
+	// forwarders that need to catch every inbound flow.
+	Promiscuous bool
+
+	// Spoofing enables stack.SetSpoofing on NIC 1, which allows
+	// endpoints to send packets sourced from addresses not assigned to
+	// the NIC. Default false. Required for L4 splice forwarders whose
+	// gonet endpoints reply with the peer's intended destination IP as
+	// their source.
+	Spoofing bool
+
+	// EndpointQueueSize sets the size of the channel.Endpoint's TX
+	// queue. Default 1024, matching CreateNetTUN.
+	EndpointQueueSize int
+
+	// IncomingQueueSize sets the buffer of the incomingPacket channel
+	// that WriteNotify hands packets to and Read consumes from. Zero
+	// (the default) preserves CreateNetTUN's unbuffered channel —
+	// WriteNotify blocks until Read pulls, providing back-pressure. A
+	// positive value buffers that many packets and causes WriteNotify
+	// to drop on full instead of blocking, which is the right policy
+	// for a multi-peer L4 splice where a single slow peer must not
+	// stall the entire stack.
+	IncomingQueueSize int
+
+	// Routes, if non-nil, fully replaces the route table the stack
+	// would otherwise build. By default the stack gets one default
+	// route per address family that has at least one LocalAddress
+	// (IPv4EmptySubnet for v4, IPv6EmptySubnet for v6). Use this to
+	// add subnet-on-link routes or to install a non-default routing
+	// policy. Pass an empty (non-nil) slice to explicitly install no
+	// routes.
+	Routes []tcpip.Route
+}
+
+// CreateNetTUN is the historical entry point. It is equivalent to
+// CreateNetTUNWithOptions with only LocalAddresses, DNSServers, and MTU
+// set, and is preserved as a thin wrapper for backwards compatibility.
 func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, *Net, error) {
-	opts := stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
-		HandleLocal:        true,
+	return CreateNetTUNWithOptions(Options{
+		LocalAddresses: localAddresses,
+		DNSServers:     dnsServers,
+		MTU:            mtu,
+	})
+}
+
+// CreateNetTUNWithOptions builds a channel-backed gVisor stack wrapped
+// as a tun.Device, returning both the device (for device.NewDevice) and
+// a *Net handle that exposes Dial/Listen helpers and the underlying
+// *stack.Stack via (*Net).Stack().
+//
+// All options behave exactly as documented on Options. Passing the
+// zero-valued Options (with the three required fields set) is
+// equivalent to CreateNetTUN.
+func CreateNetTUNWithOptions(opts Options) (tun.Device, *Net, error) {
+	handleLocal := true
+	if opts.HandleLocal != nil {
+		handleLocal = *opts.HandleLocal
 	}
+
+	queueSize := opts.EndpointQueueSize
+	if queueSize <= 0 {
+		queueSize = defaultEndpointQueueSize
+	}
+
+	var incoming chan *buffer.View
+	if opts.IncomingQueueSize > 0 {
+		incoming = make(chan *buffer.View, opts.IncomingQueueSize)
+	} else {
+		incoming = make(chan *buffer.View)
+	}
+
 	dev := &netTun{
-		ep:             channel.New(1024, uint32(mtu), ""),
-		stack:          stack.New(opts),
-		events:         make(chan tun.Event, 10),
-		incomingPacket: make(chan *buffer.View),
-		dnsServers:     dnsServers,
-		mtu:            mtu,
+		ep: channel.New(queueSize, uint32(opts.MTU), ""),
+		stack: stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
+			HandleLocal:        handleLocal,
+		}),
+		events:             make(chan tun.Event, 10),
+		incomingPacket:     incoming,
+		dnsServers:         opts.DNSServers,
+		mtu:                opts.MTU,
+		incomingDropOnFull: opts.IncomingQueueSize > 0,
 	}
 	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
@@ -76,7 +201,7 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
 	}
-	for _, ip := range localAddresses {
+	for _, ip := range opts.LocalAddresses {
 		var protoNumber tcpip.NetworkProtocolNumber
 		if ip.Is4() {
 			protoNumber = ipv4.ProtocolNumber
@@ -97,16 +222,47 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
 			dev.hasV6 = true
 		}
 	}
-	if dev.hasV4 {
-		dev.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+
+	if opts.Promiscuous {
+		if tcpipErr := dev.stack.SetPromiscuousMode(1, true); tcpipErr != nil {
+			return nil, nil, fmt.Errorf("SetPromiscuousMode: %v", tcpipErr)
+		}
 	}
-	if dev.hasV6 {
-		dev.stack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: 1})
+	if opts.Spoofing {
+		if tcpipErr := dev.stack.SetSpoofing(1, true); tcpipErr != nil {
+			return nil, nil, fmt.Errorf("SetSpoofing: %v", tcpipErr)
+		}
+	}
+
+	if opts.Routes != nil {
+		dev.stack.SetRouteTable(opts.Routes)
+	} else {
+		if dev.hasV4 {
+			dev.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+		}
+		if dev.hasV6 {
+			dev.stack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: 1})
+		}
 	}
 
 	dev.events <- tun.EventUp
 	return dev, (*Net)(dev), nil
 }
+
+// Stack returns the underlying gVisor *stack.Stack so callers can
+// install custom transport-protocol handlers (e.g. tcp.NewForwarder,
+// udp.NewForwarder) or otherwise tweak stack state that the convenience
+// helpers on *Net don't expose. The returned pointer remains owned by
+// the netTun and must not be Close'd by the caller; closing the
+// tun.Device returned by CreateNetTUN[WithOptions] will close the stack.
+func (n *Net) Stack() *stack.Stack { return n.stack }
+
+// Endpoint returns the channel-backed link endpoint serving NIC 1. Most
+// callers don't need this — Read/Write on the tun.Device already cover
+// the data path — but it's useful for tests that want to inject or
+// observe raw frames out-of-band. The returned endpoint is owned by the
+// netTun.
+func (n *Net) Endpoint() *channel.Endpoint { return n.ep }
 
 func (tun *netTun) Name() (string, error) {
 	return "go", nil
@@ -163,10 +319,24 @@ func (tun *netTun) WriteNotify() {
 	view := pkt.ToView()
 	pkt.DecRef()
 
+	if tun.closed.Load() {
+		return
+	}
+	if tun.incomingDropOnFull {
+		select {
+		case tun.incomingPacket <- view:
+		default:
+			// Buffer full; drop. Peer TCP retransmits will recover.
+		}
+		return
+	}
 	tun.incomingPacket <- view
 }
 
 func (tun *netTun) Close() error {
+	if !tun.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	tun.stack.RemoveNIC(1)
 	tun.stack.Close()
 	tun.ep.RemoveNotify(tun.notifyHandle)
